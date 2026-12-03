@@ -1,60 +1,79 @@
+import "./env.js"; // loads server/.env before anything else reads the environment
 import express from "express";
 import cors from "cors";
 import { runScheduler } from "./scheduler.js";
+import { createStore, normEmail } from "./store.js";
 import { detectLanguages, runCode, validateRunRequest, LIMITS, LANGUAGES } from "./runner.js";
 import { hashPassword, verifyPassword, createToken, requireAuth, requireRole } from "./auth.js";
+
+// Accounts, results and activity are kept by the store: MongoDB when MONGODB_URI is set,
+// otherwise a local file. Either way the data survives a restart.
+let store;
+try {
+  store = await createStore();
+} catch (err) {
+  console.error(`\nCould not start the database:\n  ${err.message}\n`);
+  process.exit(1);
+}
+console.log(`Storage: ${store.info.description}`);
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
-// In-memory "database" for now — swap for MongoDB later without
-// changing the routes below, just the storage calls.
-const users = []; // { id, name, email, passwordHash, role }
-const savedResults = [];
-const activity = []; // attempts from the sorting and Ohm's law experiments
-let nextUserId = 1;
+// Express 4 does not catch errors thrown inside async routes, so every async route goes through this.
+const wrap = (fn) => (req, res, next) =>
+  Promise.resolve(fn(req, res, next)).catch((err) => {
+    console.error(err);
+    if (!res.headersSent) res.status(500).json({ error: "Something went wrong on the server" });
+  });
+
+const publicUser = (u) => ({ id: u.id, name: u.name, email: u.email, role: u.role });
 
 app.get("/api/health", (req, res) => {
-  res.json({ status: "ok" });
+  res.json({ status: "ok", storage: store.info.kind });
 });
 
 // --- Auth routes ---
 
-app.post("/api/auth/signup", (req, res) => {
-  const { name, email, password, role } = req.body;
+app.post("/api/auth/signup", wrap(async (req, res) => {
+  const { name, email, password, role } = req.body || {};
 
   if (!name || !email || !password) {
     return res.status(400).json({ error: "name, email and password are required" });
   }
-  if (users.some((u) => u.email === email)) {
-    return res.status(400).json({ error: "An account with that email already exists" });
+  if ([name, email, password].some((v) => typeof v !== "string")) {
+    return res.status(400).json({ error: "name, email and password must be text" });
   }
 
-  const user = {
-    id: nextUserId++,
-    name,
-    email,
-    passwordHash: hashPassword(password),
-    role: role === "instructor" ? "instructor" : "student", // defaults to student
-  };
-  users.push(user);
+  let user;
+  try {
+    user = await store.users.create({
+      name: name.trim(),
+      email: normEmail(email),
+      passwordHash: hashPassword(password),
+      role: role === "instructor" ? "instructor" : "student", // defaults to student
+    });
+  } catch (err) {
+    if (err.code === "DUPLICATE_EMAIL") return res.status(400).json({ error: err.message });
+    throw err;
+  }
 
-  const token = createToken({ id: user.id, name: user.name, email: user.email, role: user.role });
-  res.json({ token, user: { id: user.id, name: user.name, email: user.email, role: user.role } });
-});
+  const pub = publicUser(user);
+  res.json({ token: createToken(pub), user: pub });
+}));
 
-app.post("/api/auth/login", (req, res) => {
-  const { email, password } = req.body;
-  const user = users.find((u) => u.email === email);
+app.post("/api/auth/login", wrap(async (req, res) => {
+  const { email, password } = req.body || {};
+  const user = typeof email === "string" && typeof password === "string" ? await store.users.findByEmail(email) : null;
 
   if (!user || !verifyPassword(password, user.passwordHash)) {
     return res.status(401).json({ error: "Invalid email or password" });
   }
 
-  const token = createToken({ id: user.id, name: user.name, email: user.email, role: user.role });
-  res.json({ token, user: { id: user.id, name: user.name, email: user.email, role: user.role } });
-});
+  const pub = publicUser(user);
+  res.json({ token: createToken(pub), user: pub });
+}));
 
 // Lets the frontend check "who am I" on page reload, using the saved token
 app.get("/api/auth/me", requireAuth, (req, res) => {
@@ -107,58 +126,56 @@ app.get("/api/experiments", (req, res) => {
 // the Gantt chart data plus per-process waiting/turnaround times.
 // requireAuth means you must be logged in — this is what lets us attach
 // the result to a specific student for progress tracking.
-app.post("/api/experiments/cpu-scheduling/run", requireAuth, (req, res) => {
-  const { algorithm, processes, quantum } = req.body;
+app.post("/api/experiments/cpu-scheduling/run", requireAuth, wrap(async (req, res) => {
+  const { algorithm, processes, quantum } = req.body || {};
 
   if (!Array.isArray(processes) || processes.length === 0) {
     return res.status(400).json({ error: "processes array is required" });
   }
 
+  let outcome;
   try {
-    const { gantt, results } = runScheduler(algorithm, processes, quantum);
-    const avgWaiting = results.reduce((sum, r) => sum + r.waiting, 0) / results.length;
-    const avgTurnaround = results.reduce((sum, r) => sum + r.turnaround, 0) / results.length;
-
-    const record = {
-      id: savedResults.length + 1,
-      studentId: req.user.id,
-      studentName: req.user.name,
-      algorithm,
-      processes,
-      gantt,
-      results,
-      avgWaiting,
-      avgTurnaround,
-      timestamp: new Date().toISOString(),
-    };
-    savedResults.push(record);
-
-    res.json(record);
+    outcome = runScheduler(algorithm, processes, quantum);
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    return res.status(400).json({ error: err.message });
   }
-});
+  const { gantt, results } = outcome;
+  const avgWaiting = results.reduce((sum, r) => sum + r.waiting, 0) / results.length;
+  const avgTurnaround = results.reduce((sum, r) => sum + r.turnaround, 0) / results.length;
+
+  const saved = await store.results.add({
+    studentId: req.user.id,
+    studentName: req.user.name,
+    algorithm,
+    processes,
+    gantt,
+    results,
+    avgWaiting,
+    avgTurnaround,
+    timestamp: new Date().toISOString(),
+  });
+  res.json(saved);
+}));
 
 // A student's own attempt history — for their personal progress view.
-app.get("/api/experiments/cpu-scheduling/my-results", requireAuth, (req, res) => {
-  res.json(savedResults.filter((r) => r.studentId === req.user.id));
-});
+app.get("/api/experiments/cpu-scheduling/my-results", requireAuth, wrap(async (req, res) => {
+  res.json(await store.results.forStudent(req.user.id));
+}));
 
 // Instructor dashboard module reads from this — all attempts across ALL students.
 // requireRole("instructor") means students get a 403 if they try to hit this.
-app.get("/api/experiments/cpu-scheduling/results", requireRole("instructor"), (req, res) => {
-  res.json(savedResults);
-});
+app.get("/api/experiments/cpu-scheduling/results", requireRole("instructor"), wrap(async (req, res) => {
+  res.json(await store.results.all());
+}));
 
 // --- Generic activity log: used by the sorting and Ohm's law experiments ---
 
-app.post("/api/activity", requireAuth, (req, res) => {
-  const { experimentId, title, summary, score } = req.body;
+app.post("/api/activity", requireAuth, wrap(async (req, res) => {
+  const { experimentId, title, summary, score } = req.body || {};
   if (!experimentId || !summary) {
     return res.status(400).json({ error: "experimentId and summary are required" });
   }
-  const record = {
-    id: activity.length + 1,
+  const saved = await store.activity.add({
     studentId: req.user.id,
     studentName: req.user.name,
     experimentId,
@@ -166,18 +183,17 @@ app.post("/api/activity", requireAuth, (req, res) => {
     summary,
     score: typeof score === "number" ? score : null, // null = practice, no score
     timestamp: new Date().toISOString(),
-  };
-  activity.push(record);
-  res.json(record);
-});
+  });
+  res.json(saved);
+}));
 
-app.get("/api/activity/mine", requireAuth, (req, res) => {
-  res.json(activity.filter((a) => a.studentId === req.user.id));
-});
+app.get("/api/activity/mine", requireAuth, wrap(async (req, res) => {
+  res.json(await store.activity.forStudent(req.user.id));
+}));
 
-app.get("/api/activity", requireRole("instructor"), (req, res) => {
-  res.json(activity);
-});
+app.get("/api/activity", requireRole("instructor"), wrap(async (req, res) => {
+  res.json(await store.activity.all());
+}));
 
 
 // --- Online code compiler: C, C++, Python and Java ---
@@ -200,14 +216,14 @@ const publicLimits = () => ({
   maxInputChars: LIMITS.stdinChars,
 });
 
-app.get("/api/runner/languages", requireAuth, async (req, res) => {
+app.get("/api/runner/languages", requireAuth, wrap(async (req, res) => {
   if (process.env.RUNNER_ENABLED === "false") {
     return res.status(503).json({ error: "Code execution is switched off on this server" });
   }
   res.json({ languages: await detectLanguages(req.query.refresh === "1"), limits: publicLimits() });
-});
+}));
 
-app.post("/api/runner/run", requireAuth, async (req, res) => {
+app.post("/api/runner/run", requireAuth, wrap(async (req, res) => {
   if (process.env.RUNNER_ENABLED === "false") {
     return res.status(503).json({ error: "Code execution is switched off on this server" });
   }
@@ -223,23 +239,41 @@ app.post("/api/runner/run", requireAuth, async (req, res) => {
       : result.outputLimit ? "output limit exceeded"
       : result.ok ? `ran successfully in ${result.ms} ms`
       : `exited with code ${result.exitCode}`;
-    activity.push({
-      id: activity.length + 1,
-      studentId: req.user.id,
-      studentName: req.user.name,
-      experimentId: "code-runner",
-      title: "Online Code Compiler",
-      summary: `${LANGUAGES[input.language].label}: ${status}`,
-      score: null,
-      timestamp: new Date().toISOString(),
-    });
+    // a problem while logging the run must never hide the student's result
+    await store.activity
+      .add({
+        studentId: req.user.id,
+        studentName: req.user.name,
+        experimentId: "code-runner",
+        title: "Online Code Compiler",
+        summary: `${LANGUAGES[input.language].label}: ${status}`,
+        score: null,
+        timestamp: new Date().toISOString(),
+      })
+      .catch((e) => console.error("Could not log the run:", e.message));
     res.json({ ...result, limits: publicLimits() });
   } catch (err) {
     res.status(err.status || 500).json({ error: err.status ? err.message : "The code runner failed" });
   }
+}));
+
+// bad JSON in a request body, and any other error that reaches here, is answered in JSON
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = err.status && err.status >= 400 && err.status < 500 ? err.status : 500;
+  res.status(status).json({ error: status === 500 ? "Something went wrong on the server" : "The request could not be read" });
 });
 
 const PORT = process.env.PORT || 4000;
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`Server running on http://localhost:${PORT}`);
 });
+
+// finish pending writes before stopping (Ctrl+C in the terminal)
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, async () => {
+    server.close();
+    await store.close().catch(() => {});
+    process.exit(0);
+  });
+}

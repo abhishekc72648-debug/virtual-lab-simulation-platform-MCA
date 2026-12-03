@@ -48,6 +48,10 @@ export function requireAuth(req, res, next) {
   if (!payload) {
     return res.status(401).json({ error: "Not authenticated" });
   }
+  if (typeof payload.id !== "string") {
+    // a session from the old in-memory version of the server: the account no longer exists
+    return res.status(401).json({ error: "Your session is out of date. Please log out and log in again." });
+  }
   req.user = payload; // { id, name, email, role }
   next();
 }

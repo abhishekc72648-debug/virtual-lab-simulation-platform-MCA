@@ -9,6 +9,7 @@
 
 import { spawn } from "child_process";
 import fs from "fs/promises";
+import { existsSync, readdirSync } from "fs";
 import os from "os";
 import path from "path";
 
@@ -48,9 +49,14 @@ const KEEP_ENV = new Set([
 ]);
 
 // student programs get a minimal environment, not the server's full one
-function cleanEnv() {
+function cleanEnv(extraPath) {
   const env = { PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" };
   for (const [k, v] of Object.entries(process.env)) if (KEEP_ENV.has(k.toUpperCase())) env[k] = v;
+  if (extraPath) {
+    // a compiler found outside PATH needs its own folder on PATH (DLLs, helper programs, 'java' for a fake javac...)
+    const key = Object.keys(env).find((k) => k.toUpperCase() === "PATH") || "PATH";
+    env[key] = extraPath + path.delimiter + (env[key] || "");
+  }
   return env;
 }
 
@@ -70,7 +76,7 @@ function killTree(child) {
 }
 
 // Runs one command (no shell, so nothing the student types can be interpreted as a command).
-export function execute(cmd, args, { cwd, input = "", timeoutMs, maxBytes = LIMITS.outputBytes, limitResources = false }) {
+export function execute(cmd, args, { cwd, input = "", timeoutMs, maxBytes = LIMITS.outputBytes, limitResources = false, extraPath = null }) {
   return new Promise((resolve) => {
     const started = Date.now();
     let command = cmd;
@@ -81,7 +87,7 @@ export function execute(cmd, args, { cwd, input = "", timeoutMs, maxBytes = LIMI
     }
     let child;
     try {
-      child = spawn(command, argv, { cwd, env: cleanEnv(), detached: !IS_WIN, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+      child = spawn(command, argv, { cwd, env: cleanEnv(extraPath), detached: !IS_WIN, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
     } catch (e) {
       return resolve({ code: null, signal: null, spawnError: e.message, stdout: "", stderr: "", timedOut: false, outputLimit: false, ms: 0 });
     }
@@ -143,8 +149,41 @@ async function probe(candidate, flag) {
   return execute(cmd, [...pre, flag], { cwd: os.tmpdir(), timeoutMs: 8000 });
 }
 
+// Folders where compilers usually live when they were not added to PATH.
+export function extraToolDirs() {
+  const dirs = [];
+  if (process.env.RUNNER_EXTRA_PATHS) dirs.push(...process.env.RUNNER_EXTRA_PATHS.split(path.delimiter).filter(Boolean));
+  if (IS_WIN) {
+    const drive = process.env.SystemDrive || "C:";
+    dirs.push(
+      `${drive}\\msys64\\ucrt64\\bin`, `${drive}\\msys64\\mingw64\\bin`, `${drive}\\msys64\\clang64\\bin`,
+      `${drive}\\mingw64\\bin`, `${drive}\\MinGW\\bin`, `${drive}\\TDM-GCC-64\\bin`,
+    );
+    if (process.env.JAVA_HOME) dirs.push(path.join(process.env.JAVA_HOME, "bin"));
+    const bases = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"]].filter(Boolean);
+    for (const base of bases) {
+      for (const vendor of ["Eclipse Adoptium", "Java", "Microsoft", "Amazon Corretto", "Zulu", "BellSoft", "Semeru"]) {
+        try {
+          for (const d of readdirSync(path.join(base, vendor))) dirs.push(path.join(base, vendor, d, "bin"));
+        } catch { /* folder does not exist */ }
+      }
+    }
+  } else {
+    dirs.push("/usr/local/bin", "/opt/homebrew/bin");
+    if (process.env.JAVA_HOME) dirs.push(path.join(process.env.JAVA_HOME, "bin"));
+  }
+  return dirs;
+}
+
+const exeName = (name) => (IS_WIN ? `${name}.exe` : name);
+const inDir = (dir, name) => {
+  const p = path.join(dir, exeName(name));
+  return existsSync(p) ? p : null;
+};
+
 async function probeAll() {
   const tools = {};
+  const dirs = extraToolDirs();
 
   const pyCandidates = IS_WIN ? [["python"], ["py", "-3"], ["python3"]] : [["python3"], ["python"]];
   tools.python = { available: false };
@@ -156,27 +195,53 @@ async function probeAll() {
     }
   }
 
-  const findCompiler = async (candidates) => {
-    for (const cand of candidates) {
-      const r = await probe(cand, "--version");
-      if (!r.spawnError && r.code === 0) return { available: true, cmd: cand, version: firstLine(text(r)) };
+  // names are tried on PATH first, then inside the usual install folders
+  const findCompiler = async (names) => {
+    for (const name of names) {
+      const r = await probe([name], "--version");
+      if (!r.spawnError && r.code === 0) return { available: true, cmd: [name], version: firstLine(text(r)) };
+    }
+    for (const dir of dirs) {
+      for (const name of names) {
+        const abs = inDir(dir, name);
+        if (!abs) continue;
+        const r = await execute(abs, ["--version"], { cwd: os.tmpdir(), timeoutMs: 8000, extraPath: dir });
+        if (!r.spawnError && r.code === 0) {
+          return { available: true, cmd: [abs], binDir: dir, version: `${firstLine(text(r))} (found in ${dir})` };
+        }
+      }
     }
     return { available: false };
   };
-  tools.c = await findCompiler([["gcc"], ["cc"], ["clang"]]);
-  tools.cpp = await findCompiler([["g++"], ["c++"], ["clang++"]]);
+  tools.c = await findCompiler(["gcc", "cc", "clang"]);
+  tools.cpp = await findCompiler(["g++", "c++", "clang++"]);
 
   tools.java = { available: false };
-  const javac = await probe(["javac"], "-version");
-  const java = await probe(["java"], "-version");
-  if (!java.spawnError && java.code === 0) {
-    if (!javac.spawnError && javac.code === 0) {
-      tools.java = { available: true, mode: "javac", version: `${firstLine(text(javac))}, ${firstLine(text(java))}` };
-    } else {
-      // no javac on PATH: Java 11+ can still compile and run a single file with 'java File.java'
-      const mods = await execute("java", ["--list-modules"], { cwd: os.tmpdir(), timeoutMs: 8000 });
-      if (/jdk\.compiler/.test(mods.stdout)) {
-        tools.java = { available: true, mode: "source", version: `${firstLine(text(java))} (single-file mode, javac not found)` };
+  const tryJava = async (javac, java, binDir) => {
+    const opts = { cwd: os.tmpdir(), timeoutMs: 8000, extraPath: binDir };
+    const jr = await execute(java, ["-version"], opts);
+    if (jr.spawnError || jr.code !== 0) return null;
+    const where = binDir ? ` (found in ${binDir})` : "";
+    const cr = await execute(javac, ["-version"], opts);
+    if (!cr.spawnError && cr.code === 0) {
+      return { available: true, mode: "javac", javac, java, binDir, version: `${firstLine(text(cr))}, ${firstLine(text(jr))}${where}` };
+    }
+    // no javac: Java 11+ can still compile and run a single file with 'java File.java'
+    const mods = await execute(java, ["--list-modules"], opts);
+    if (/jdk\.compiler/.test(mods.stdout)) {
+      return { available: true, mode: "source", javac: null, java, binDir, version: `${firstLine(text(jr))} (single-file mode, javac not found)${where}` };
+    }
+    return null;
+  };
+  tools.java = (await tryJava("javac", "java", null)) || tools.java;
+  if (!tools.java.available) {
+    for (const dir of dirs) {
+      const j = inDir(dir, "java");
+      if (!j) continue;
+      const found = await tryJava(inDir(dir, "javac") || "javac", j, dir);
+      if (found) {
+        tools.java = found;
+        break;
       }
     }
   }
@@ -274,8 +339,8 @@ export async function runCode({ language, code, stdin = "" }) {
   try {
     dir = await fs.mkdtemp(path.join(os.tmpdir(), "vlab-run-"));
     const run = (cmd, args, resources = true) =>
-      execute(cmd, args, { cwd: dir, input: stdin, timeoutMs: LIMITS.runMs, limitResources: resources });
-    const build = (cmd, args) => execute(cmd, args, { cwd: dir, timeoutMs: LIMITS.compileMs });
+      execute(cmd, args, { cwd: dir, input: stdin, timeoutMs: LIMITS.runMs, limitResources: resources, extraPath: tool.binDir });
+    const build = (cmd, args) => execute(cmd, args, { cwd: dir, timeoutMs: LIMITS.compileMs, extraPath: tool.binDir });
 
     if (language === "python") {
       await fs.writeFile(path.join(dir, "main.py"), code, "utf8");
@@ -301,13 +366,13 @@ export async function runCode({ language, code, stdin = "" }) {
     await fs.writeFile(path.join(dir, file), code, "utf8");
     const jvm = ["-Xmx256m", "-XX:+UseSerialGC"];
     if (tool.mode === "javac") {
-      const c = await build("javac", ["-encoding", "UTF-8", file]);
+      const c = await build(tool.javac, ["-encoding", "UTF-8", file]);
       if (c.spawnError || c.code !== 0 || c.timedOut) return compileFailure(language, c, dir);
       const warnings = tidy(`${c.stdout}\n${c.stderr}`, dir);
-      const r = await run("java", [...jvm, "-cp", dir, names.runClass], false);
+      const r = await run(tool.java, [...jvm, "-cp", dir, names.runClass], false);
       return runResult(language, warnings ? { output: warnings, ms: c.ms } : null, r);
     }
-    const r = await run("java", [...jvm, file], false);
+    const r = await run(tool.java, [...jvm, file], false);
     if (r.code !== 0 && /error: compilation failed/.test(r.stderr)) return compileFailure(language, r, dir);
     return runResult(language, null, r);
   } finally {
